@@ -131,7 +131,7 @@ jobs:
             LLVM_IAS=1 \
             olddefconfig
 
-          # Pre-generate UAPI headers & SELinux flask.h before parallel build
+          # Pre-generate UAPI headers & SELinux flask.h before parallel full build
           make O=out \
             CC=clang \
             LLVM=1 \
@@ -142,7 +142,8 @@ jobs:
             CC=clang \
             LLVM=1 \
             LLVM_IAS=1 \
-            security/selinux/flask.h
+            -j"$(nproc)" \
+            security/selinux/
 
           make O=out \
             CC=clang \
