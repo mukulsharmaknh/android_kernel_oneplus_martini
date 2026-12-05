@@ -1,0 +1,297 @@
+name: Build OnePlus 9RT 6.18 Kernel (BakaSU + SUSFS + NoMount)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stock_boot:
+        description: 'Source stock boot image firmware version'
+        required: true
+        default: '16.0.5.300'
+        type: choice
+        options:
+          - '16.0.5.300'
+          - '16.0.5.1002'
+          - '16.0.3.500'
+      boot_img_url:
+        description: 'Optional direct URL to source boot.img (overrides stock_boot release lookup)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Compile 6.18.32 Kernel
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Configure Fast APT Mirror
+        uses: vegardit/fast-apt-mirror.sh@v1
+
+      - name: Make Build Environment
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc \
+            binutils \
+            bison \
+            build-essential \
+            cpio \
+            curl \
+            device-tree-compiler \
+            dwarves \
+            flex \
+            gcc-aarch64-linux-gnu \
+            git \
+            kmod \
+            libdw-dev \
+            libelf-dev \
+            libssl-dev \
+            lld \
+            lz4 \
+            make \
+            python-is-python3 \
+            python3 \
+            unzip \
+            wget \
+            zip \
+            zlib1g-dev \
+            zstd
+
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Prepare Compiler
+        run: |
+          set -euo pipefail
+          mkdir -p compiler
+          git clone \
+            --depth=1 \
+            --filter=blob:none \
+            --sparse \
+            -b android17-release \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+            compiler/clang-repo
+          git -C compiler/clang-repo sparse-checkout set clang-r584948b
+          mv compiler/clang-repo/clang-r584948b compiler/clang-bin
+          rm -rf compiler/clang-repo
+          compiler/clang-bin/bin/clang --version
+          compiler/clang-bin/bin/ld.lld --version
+
+      - name: Set Build Info
+        run: |
+          set -euo pipefail
+          BUILD_DATE=$(date +%Y%m%d)
+          echo "BUILD_DATE=${BUILD_DATE}" >> "$GITHUB_ENV"
+
+      - name: Compile Kernel
+        run: |
+          set -euo pipefail
+          export PATH="$(pwd)/compiler/clang-bin/bin:$PATH"
+          export LD_LIBRARY_PATH="$(pwd)/compiler/clang-bin/lib:${LD_LIBRARY_PATH:-}"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          ln -sfn ../NoMount/kernel/src fs/nomount
+          grep -n "SUSFS_VERSION" include/linux/susfs.h
+
+          make O=out \
+            CC=clang \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            martini_defconfig
+
+          ./scripts/config --file out/.config \
+            -d CONFIG_KSU_TRACEPOINT_HOOK \
+            -d CONFIG_KSU_MANUAL_HOOK \
+            -e CONFIG_KSU \
+            -e CONFIG_KSU_SUSFS \
+            -e CONFIG_KSU_SUSFS_SUS_PATH \
+            -e CONFIG_KSU_SUSFS_SUS_MOUNT \
+            -e CONFIG_KSU_SUSFS_SUS_KSTAT \
+            -e CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            -e CONFIG_KSU_SUSFS_ENABLE_LOG \
+            -e CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+            -e CONFIG_KSU_SUSFS_SUS_MAP \
+            -e CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER \
+            -e CONFIG_NOMOUNT
+
+          make O=out \
+            CC=clang \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            olddefconfig
+
+          # Pre-generate UAPI headers & SELinux flask.h before parallel build
+          make O=out \
+            CC=clang \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            headers
+
+          make O=out \
+            CC=clang \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            security/selinux/flask.h
+
+          make O=out \
+            CC=clang \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            -j"$(nproc)" \
+            Image dtbs modules
+
+          KERNEL_RELEASE=$(cat out/include/config/kernel.release)
+          echo "Kernel Release: ${KERNEL_RELEASE}"
+          echo "KERNEL_RELEASE=${KERNEL_RELEASE}" >> "$GITHUB_ENV"
+
+      - name: Verify Kernel Build
+        run: |
+          set -euo pipefail
+          IMAGE="out/arch/arm64/boot/Image"
+          DTB="out/arch/arm64/boot/dts/qcom/sm8350-oneplus-martini.dtb"
+          if [ ! -s "$IMAGE" ]; then
+            echo "ERROR: Kernel Image not generated!"
+            exit 1
+          fi
+          if [ ! -s "$DTB" ]; then
+            echo "ERROR: Martini DTB not generated!"
+            exit 1
+          fi
+          ls -lh "$IMAGE" "$DTB"
+          echo "Kernel Release: $(cat out/include/config/kernel.release)"
+
+      - name: Package with AnyKernel3
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          cp out/arch/arm64/boot/Image AnyKernel3/Image
+          cp out/arch/arm64/boot/dts/qcom/sm8350-oneplus-martini.dtb AnyKernel3/dtb
+          mkdir -p AnyKernel3/modules/vendor/lib/modules
+          find out -type f -name "*.ko" -exec cp {} AnyKernel3/modules/vendor/lib/modules/ \;
+
+          cat > AnyKernel3/anykernel.sh << 'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## BakaSU + SUSFS v2.4.0 + NoMount (Martini 6.18)
+
+          properties() { '
+          kernel.string=6.18.32-martini-r158-wlan-modem (BakaSU + SUSFS + NoMount)
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=1
+          device.name1=martini
+          device.name2=OnePlus9RT
+          device.name3=MT2110
+          device.name4=OP5155L1
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          block=boot
+          is_slot_device=auto
+          ramdisk_compression=auto
+          patch_vbmeta_flag=auto
+          no_magisk_check=1
+
+          . tools/ak3-core.sh
+
+          ui_print "Starting Martini 6.18 kernel installation..."
+          ui_print "-> BakaSU + SUSFS v2.4.0 + NoMount"
+
+          if [ -L "/dev/block/bootdevice/by-name/init_boot_a" ] || [ -L "/dev/block/by-name/init_boot_a" ]; then
+            split_boot
+            flash_boot
+          else
+            dump_boot
+            write_boot
+          fi
+          EOF
+          chmod 0755 AnyKernel3/anykernel.sh
+
+          ZIP_NAME="Mukul-BakaSU-9RT-6.18-${{ env.BUILD_DATE }}.zip"
+          mkdir -p release_assets
+          (cd AnyKernel3 && zip -r9 "../${ZIP_NAME}" . -x ".git/*" -x "README.md" -x "*placeholder")
+          cp "${ZIP_NAME}" release_assets/
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          ls -lh "${ZIP_NAME}"
+
+      - name: Pack Boot Image
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          STOCK_BOOT="${{ inputs.stock_boot }}"
+          BOOT_URL="${{ inputs.boot_img_url }}"
+
+          mkdir -p boot_pack
+          cd boot_pack
+
+          if [ -n "$BOOT_URL" ]; then
+            echo "Downloading source boot image from custom URL..."
+            curl -fL "$BOOT_URL" -o boot_origin.img
+          elif gh release download stock-boot --repo "${{ github.repository }}" --pattern "boot-${STOCK_BOOT}.img" --output boot_origin.img --clobber 2>/dev/null; then
+            echo "Downloaded boot-${STOCK_BOOT}.img from ${{ github.repository }} release 'stock-boot'."
+          elif gh release download hi --repo mukulsharmaknh/Kernel_oplus_sm8350_9RT --pattern "boot-${STOCK_BOOT}.img" --output boot_origin.img --clobber 2>/dev/null; then
+            echo "Downloaded boot-${STOCK_BOOT}.img from Kernel_oplus_sm8350_9RT release 'hi'."
+          else
+            echo "::warning::Source boot-${STOCK_BOOT}.img not found in release 'stock-boot' (this repo), release 'hi' (requires accessible asset + GH_PAT if private), or boot_img_url. Skipping boot.img repack."
+            echo "BOOT_IMG_BUILT=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          wget -q --tries=5 --timeout=30 \
+            "https://raw.githubusercontent.com/miaizhe/magiskboot-linux/main/x86_64/magiskboot" \
+            -O magiskboot
+          chmod +x magiskboot
+
+          ./magiskboot unpack boot_origin.img
+          cp ../out/arch/arm64/boot/Image kernel
+          BOOT_NAME="boot-Mukul-BakaSU-9RT-6.18-${{ env.BUILD_DATE }}.img"
+          ./magiskboot repack boot_origin.img "../${BOOT_NAME}"
+          mkdir -p ../release_assets
+          cp "../${BOOT_NAME}" ../release_assets/
+          echo "BOOT_NAME=${BOOT_NAME}" >> "$GITHUB_ENV"
+          echo "BOOT_IMG_BUILT=true" >> "$GITHUB_ENV"
+          ls -lh "../${BOOT_NAME}"
+
+      - name: Upload AnyKernel3 ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Martini_6.18_AnyKernel3
+          path: ${{ env.ZIP_NAME }}
+
+      - name: Upload Repacked Boot Image
+        if: env.BOOT_IMG_BUILT == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Martini_6.18_Boot_Image
+          path: ${{ env.BOOT_NAME }}
+
+      - name: Upload Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: 6.18-${{ env.BUILD_DATE }}
+          name: Martini 6.18 Kernel (${{ env.BUILD_DATE }})
+          body: |
+            ## OnePlus 9RT 6.18.32 Kernel
+            - **Kernel Release:** `${{ env.KERNEL_RELEASE }}`
+            - **Root:** BakaSU + SUSFS v2.4.0 + NoMount
+            - **Source Boot Input:** `${{ inputs.stock_boot }}`
+            - **Boot Image Repacked:** `${{ env.BOOT_IMG_BUILT }}`
+          files: release_assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
