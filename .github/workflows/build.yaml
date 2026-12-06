@@ -6,16 +6,16 @@ on:
       stock_boot:
         description: 'Source stock boot image firmware version'
         required: true
-        default: '16.0.5.300'
+        default: '16.0.3.500'
         type: choice
         options:
+          - '16.0.3.500'
           - '16.0.5.300'
           - '16.0.5.1002'
-          - '16.0.3.500'
       boot_img_url:
-        description: 'Optional direct URL to source boot.img (overrides stock_boot release lookup)'
+        description: 'Direct URL to source boot.img (overrides stock_boot release lookup)'
         required: false
-        default: ''
+        default: 'https://github.com/mukulsharmaknh/chippa_a/releases/download/16.0.3.500/boot-16.0.3.500.img'
         type: string
 
 permissions:
@@ -119,6 +119,7 @@ jobs:
           export LD_LIBRARY_PATH="$(pwd)/compiler/clang-bin/lib:${LD_LIBRARY_PATH:-}"
           export ARCH=arm64
           export SUBARCH=arm64
+          export LOCALVERSION=""
 
           ln -sfn ../KernelSU/kernel drivers/kernelsu
           ln -sfn ../NoMount/kernel/src fs/nomount
@@ -264,8 +265,10 @@ jobs:
           cd boot_pack
 
           if [ -n "$BOOT_URL" ]; then
-            echo "Downloading source boot image from custom URL..."
+            echo "Downloading source boot image from URL: $BOOT_URL"
             curl -fL "$BOOT_URL" -o boot_origin.img
+          elif gh release download "${STOCK_BOOT}" --repo mukulsharmaknh/chippa_a --pattern "boot-${STOCK_BOOT}.img" --output boot_origin.img --clobber 2>/dev/null; then
+            echo "Downloaded boot-${STOCK_BOOT}.img from mukulsharmaknh/chippa_a release '${STOCK_BOOT}'."
           elif gh release download stock-boot --repo "${{ github.repository }}" --pattern "boot-${STOCK_BOOT}.img" --output boot_origin.img --clobber 2>/dev/null; then
             echo "Downloaded boot-${STOCK_BOOT}.img from ${{ github.repository }} release 'stock-boot'."
           elif gh release download hi --repo mukulsharmaknh/Kernel_oplus_sm8350_9RT --pattern "boot-${STOCK_BOOT}.img" --output boot_origin.img --clobber 2>/dev/null; then
